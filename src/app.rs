@@ -66,6 +66,11 @@ pub struct App {
     pub spot_rest: crate::walk::Rest,
     /// The node a right-click menu on the graph was opened over.
     pub menu_node: Option<usize>,
+    /// The layers panel on the graph: open or minimised, the layer being renamed, the layer whose transparency and
+    /// colour are open.
+    pub layers_open: bool,
+    pub layer_rename: Option<usize>,
+    pub layer_edit: Option<usize>,
     pub focus_mode: Option<crate::explore::FocusMode>,
     /// Downstream waves, routes and bottlenecks (Query tab).
     pub explore: crate::explore::ExploreState,
@@ -216,6 +221,9 @@ impl App {
             spot_version: 0,
             spot_rest: crate::walk::Rest::Dim,
             menu_node: None,
+            layers_open: false,
+            layer_rename: None,
+            layer_edit: None,
             focus_mode: None,
             explore: Default::default(),
             tours: vec![],
@@ -2413,6 +2421,94 @@ f 2 4 8 6
         let shown: Vec<&str> = (0..h.app.s.g.n()).filter(|&i| h.app.s.vis[i]).map(|i| h.app.s.g.ids[i].as_str()).collect();
         assert!(shown.contains(&"n5") && shown.contains(&"n12") && shown.contains(&"n120"), "{shown:?}");
         assert!(!shown.contains(&"n50"));
+    }
+
+    #[test]
+    fn layers_and_copying_an_attribute_of_the_selection() {
+        let dir = std::env::temp_dir().join(format!("graphsight-layers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("e.csv"), "source,target\na,b\nb,c\nc,d\nd,e\n").unwrap();
+        std::fs::write(dir.join("n.csv"), "id,name\na,Pump A\nb,Valve B\nc,\nd,Tank D\ne,Pipe E\n").unwrap();
+        let mut h = Harness::new();
+        h.app.load_path(dir.join("e.csv"), Some(PendKindHint::Edges));
+        h.app.load_path(dir.join("n.csv"), Some(PendKindHint::Nodes));
+        h.frames(4);
+        let id = |h: &Harness, s: &str| h.app.s.g.index[s] as usize;
+        let ctx = h.ctx.clone();
+
+        // copy one attribute of the selected nodes; c has no name and is left out
+        for n in ["a", "b", "c"] {
+            h.app.s.set_selected(id(&h, n), true);
+        }
+        h.app.copy_selected_values(&ctx, Some("name"));
+        assert!(h.app.toast.as_ref().unwrap().0.starts_with("Copied 2 values of “name” (1 without"), "{:?}", h.app.toast);
+        h.app.copy_selected_values(&ctx, None);
+        assert!(h.app.toast.as_ref().unwrap().0.starts_with("Copied 3 values of “id”"));
+
+        // a layer from the selection takes the nodes and the edges between them
+        h.app.s.layers.push(crate::layers::Layer { name: "Plant".into(), ..Default::default() });
+        h.app.s.move_selection_to_layer(Some(0));
+        assert_eq!(h.app.s.layer_ix.counts[0], (3, 2), "a, b, c and the edges a–b, b–c");
+        // a second layer takes c away from the first
+        h.app.s.clear_selection();
+        h.app.s.set_selected(id(&h, "c"), true);
+        h.app.s.set_selected(id(&h, "d"), true);
+        h.app.s.layers.push(crate::layers::Layer { name: "Tanks".into(), ..Default::default() });
+        h.app.s.move_selection_to_layer(Some(1));
+        // the edge b–c stays in Plant: edges are members in their own right
+        assert_eq!(h.app.s.layer_ix.counts, vec![(2, 2), (2, 1)]);
+        h.app.s.clear_selection();
+
+        // one colour and opacity
+        h.app.s.layers[0].colour = Some([255, 0, 0]);
+        h.app.s.layers[0].opacity = 0.5;
+        h.frames(2);
+        let na = h.app.draw.nodes.iter().find(|n| n.idx as usize == id(&h, "a")).unwrap();
+        assert_eq!(&na.rgba[..3], &[255, 0, 0]);
+        assert!(na.rgba[3] <= 128, "{:?}", na.rgba);
+        let ne = h.app.draw.nodes.iter().find(|n| n.idx as usize == id(&h, "e")).unwrap();
+        assert_eq!(ne.rgba[3], 255, "outside every layer: as drawn");
+
+        // locked: clicking it selects nothing, Ctrl+A leaves it out
+        h.app.s.layers[1].locked = true;
+        h.app.s.layers_changed();
+        h.frames(1);
+        let pd = h.node_screen_pos(id(&h, "d"));
+        h.click(pd, Modifiers::NONE);
+        assert!(!h.app.s.sel[id(&h, "d")]);
+        h.mods = Modifiers::CTRL;
+        h.frame(vec![Event::Key { key: egui::Key::A, physical_key: Some(egui::Key::A), pressed: true, repeat: false, modifiers: Modifiers::CTRL }]);
+        h.mods = Modifiers::NONE;
+        h.frames(1);
+        assert!(h.app.s.sel[id(&h, "a")] && !h.app.s.sel[id(&h, "d")] && !h.app.s.sel[id(&h, "c")]);
+        h.app.s.clear_selection();
+
+        // switched off: its nodes and edges go
+        h.app.s.layers[0].visible = false;
+        h.app.s.layers_changed();
+        h.frames(2);
+        assert_eq!((h.app.s.n_vis, h.app.s.n_vis_edges), (3, 2), "c, d, e with c–d and d–e");
+        assert!(!h.app.draw.nodes.iter().any(|n| n.idx as usize == id(&h, "a")));
+
+        // kept in the session
+        let file = dir.join("layers.graphsight");
+        h.app.save_project_to(&file).unwrap();
+        let mut h2 = Harness::new();
+        h2.app.open_project(&file);
+        h2.frames(2);
+        assert_eq!(h2.app.s.layers.len(), 2);
+        assert_eq!(h2.app.s.n_vis, 3);
+        assert!(h2.app.s.node_locked(h2.app.s.g.index["d"] as usize));
+
+        // the layers panel on the graph draws, open and minimised
+        h.app.layers_open = true;
+        h.app.layer_edit = Some(1);
+        h.frames(2);
+        assert!(h.last_texts.iter().any(|t| t.0 == "Layers"), "{:?}", h.last_texts);
+        h.app.layers_open = false;
+        h.frames(2);
+        assert!(h.last_texts.iter().any(|t| t.0.starts_with("2 layers · 1 off")), "{:?}", h.last_texts);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

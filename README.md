@@ -144,6 +144,17 @@ the graph can stay *As is*, be *Dimmed* or *Hidden* (one setting, shared with ro
 waves). Clicking other nodes does not end the walk; the arrow keys go on from another node once it is selected. A small panel at the bottom left shows where you are and what is
 next, and the view follows when the walk reaches the edge of the screen.
 
+**Layers** — a small rounded panel at the top right of the graph (minimised it is only a pill, "2 layers").
+**+** makes a layer from the selected nodes and edges (and the edges between the selected nodes); each layer's row
+has an eye to switch it off and on, a lock (locked nodes and edges cannot be clicked, box-selected or dragged on the
+graph), its transparency and an optional single colour for all its nodes and edges, and a bin. Double-click a name to
+rename it; right-click a layer to add the selection to it or select what is in it. A node or edge is in one layer at
+most. Right-click the graph with nodes selected ▸ *Put in a layer* does the same. Layers are saved in the session.
+
+**Copying values** — with nodes selected, right-click the graph ▸ *Copy an attribute of the N selected* (or *Copy
+values* in the Inspector) and pick an attribute: its values for all the selected nodes go to the clipboard, separated
+by commas.
+
 **Focus mode** — double-click a node: it and everything within a number of steps of it stand out, the rest is
 dimmed (or hidden, or left as it is). **+ / −** or **Alt + scroll** take in more or fewer steps; **Esc** leaves.
 
@@ -275,6 +286,7 @@ graphsight --help
 | `shapes.rs` | the ten node shapes: flat outlines, the solids for 3D, shading and drawing |
 | `explore.rs` | focus mode and downstream reach, bottlenecks, routes between two nodes; their panels |
 | `timebar.rs` | the time bar: reading dates, days / months / years, filtering by time |
+| `layers.rs` | layers of nodes and edges, the layers panel on the graph, copying values of the selection |
 | `walk.rs` | walking the graph with the arrow keys: the path, the next steps, going back |
 | `presets.rs` | named presets of the appearance, edge attributes, filters and layout settings (`presets.json`) |
 | `expr.rs` | filter expression parser/evaluator |

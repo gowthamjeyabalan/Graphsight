@@ -312,9 +312,10 @@ impl App {
         }
 
         self.maximize_button(ui, rect);
-        self.time_bar(ui, rect);
+        let time_bar = self.time_bar(ui, rect);
         self.walk_panel(ui, rect);
         self.spot_panel(ui, rect);
+        self.layers_panel(ui, rect, time_bar);
 
         // tooltip
         if let (Some(e), None, None, true) = (self.hover_edge, self.hover, self.box_start, self.settings.show_tooltips && self.section_drag.is_none()) {
@@ -645,7 +646,7 @@ impl App {
                     }
                     let proj = self.s.projector(&self.cam, size);
                     for i in 0..self.s.g.n() {
-                        if self.s.vis[i] && !self.s.section_hides(i) {
+                        if self.s.vis[i] && !self.s.section_hides(i) && !self.s.node_locked(i) {
                             if let Some((sp, _, _)) = proj.at(&self.s, i) {
                                 if r.contains((sp + rect.min.to_vec2()).to_pos2()) {
                                     self.s.set_selected(i, true);
@@ -764,7 +765,7 @@ impl App {
             }
             if all {
                 for i in 0..self.s.g.n() {
-                    if self.s.vis[i] {
+                    if self.s.vis[i] && !self.s.node_locked(i) {
                         self.s.set_selected(i, true);
                     }
                 }
@@ -2104,6 +2105,11 @@ impl App {
             }
         } else {
             ui.weak("Right-click a node for more");
+        }
+        if many > 0 {
+            ui.separator();
+            self.copy_values_menu(ui, false);
+            self.layer_menu(ui);
         }
         if close {
             ui.close();

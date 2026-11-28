@@ -716,7 +716,7 @@ impl App {
             }
 
             ui.horizontal(|ui| {
-                ui.menu_button("＋ Add rule", |ui| {
+                ui.menu_button("+ Add rule", |ui| {
                     ui.set_min_width(180.0);
                     egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                         for c in cols {
@@ -761,7 +761,7 @@ impl App {
                     self.s.filter.edge_rules.remove(r);
                     changed = true;
                 }
-                ui.menu_button("＋ Add edge rule", |ui| {
+                ui.menu_button("+ Add edge rule", |ui| {
                     ui.set_min_width(180.0);
                     egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                         for c in &self.s.g.edge_cols {
@@ -906,7 +906,10 @@ impl App {
                 }
             });
         } else {
-            ui.label(format!("{} nodes selected", sel.len()));
+            ui.horizontal(|ui| {
+                ui.label(format!("{} nodes selected", sel.len()));
+                self.copy_values_menu(ui, true);
+            });
             // quick numeric summary
             egui::Grid::new("sel_stats").striped(true).num_columns(2).show(ui, |ui| {
                 for c in self.s.g.node_cols.iter().filter(|c| c.is_numeric() && !c.hint_cat).take(8) {
@@ -924,7 +927,7 @@ impl App {
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             let some = self.s.sel_count > 0;
-            if ui.add_enabled(some, egui::Button::new("＋ Neighbours")).clicked() {
+            if ui.add_enabled(some, egui::Button::new("+ Neighbours")).clicked() {
                 self.s.select_neighbors();
             }
             if ui.add_enabled(some, egui::Button::new("Invert")).clicked() {

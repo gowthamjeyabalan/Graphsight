@@ -630,6 +630,10 @@ pub struct Session {
     pub edge_attrs: Vec<crate::edgeattr::EdgeAttr>,
     /// The time bar's settings, and every node's date in its column (worked out once per column and graph).
     pub time: crate::timebar::TimeSettings,
+    /// Layers (the Layers panel), a counter that changes with them, and which layer each node and edge is in.
+    pub layers: Vec<crate::layers::Layer>,
+    pub layers_version: u64,
+    pub layer_ix: crate::layers::LayerIndex,
     time_key: Option<(String, usize, usize)>,
     time_vals: Vec<f64>,
     /// Solids from an OBJ file, the settings for them, which solid each node has, and how many matched.
@@ -689,6 +693,9 @@ impl Default for Session {
             time: Default::default(),
             time_key: None,
             time_vals: vec![],
+            layers: vec![],
+            layers_version: 0,
+            layer_ix: Default::default(),
             geo: None,
             geo_set: Default::default(),
             geo_node: vec![],
@@ -861,6 +868,7 @@ impl Session {
     // ── visibility ──
 
     pub fn recompute_visibility(&mut self) {
+        self.update_layer_index();
         let time_days = (self.time.show && self.time.cursor.is_some()).then(|| self.time_days()).filter(|d| !d.is_empty());
         let g = &self.g;
         let n = g.n();
@@ -880,7 +888,15 @@ impl Session {
                 }
             }
         }
-        // what the filter below takes out is only dimmed; hand-hidden nodes and nodes outside the subgraph are gone
+        if !self.layers.is_empty() {
+            for i in 0..n {
+                if self.node_layer(i).is_some_and(|l| !l.visible) {
+                    vis[i] = false;
+                }
+            }
+        }
+        // what the filter below takes out is only dimmed; hand-hidden nodes, nodes outside the subgraph and nodes in
+        // a layer that is off are gone
         let before_filter = vis.clone();
         for r in self.filter.rules.iter().filter(|r| r.enabled) {
             subgraph::rule_pass(g, r, &mut vis);
@@ -930,7 +946,7 @@ impl Session {
                 subgraph::col_pass(col, &r.kind, &mut edge_vis);
             }
         }
-        let mut n_edges = g.edges.iter().zip(&edge_vis).filter(|&(&(s, t), &ok)| ok && vis[s as usize] && vis[t as usize]).count();
+        let mut n_edges = g.edges.iter().zip(&edge_vis).enumerate().filter(|&(e, (&(s, t), &ok))| ok && vis[s as usize] && vis[t as usize] && !self.edge_layer_off(e)).count();
         for list in self.bridge_lists() {
             n_edges += list.iter().filter(|&&(s, t, _)| vis[s as usize] && vis[t as usize]).count();
         }
@@ -1913,6 +1929,10 @@ pub fn build_draw_list(s: &Session, cam: &ViewCam, size: V2, hi: &Highlight, out
         if !passes && !dim_hidden {
             return None;
         }
+        let layer = s.edge_layer(e);
+        if layer.is_some_and(|l| !l.visible) {
+            return None;
+        }
         let both = both && passes;
         let cut = out_of(ai) || out_of(bi);
         if cut && section_hide {
@@ -1969,6 +1989,17 @@ pub fn build_draw_list(s: &Session, cam: &ViewCam, size: V2, hi: &Highlight, out
         alpha *= depth_k((da + db) * 0.5, 0.5);
         if kind == 2 {
             alpha = 0.95 * depth_k((da + db) * 0.5, 0.25);
+        }
+        // its layer: faded, or all in one colour
+        let c = match layer {
+            Some(l) => {
+                alpha *= l.opacity;
+                if kind != 2 { l.colour.unwrap_or(c) } else { c }
+            }
+            None => c,
+        };
+        if alpha <= 0.0 {
+            return None;
         }
         let w = s.style.edge_w.as_ref().map_or(1.0, |w| w[e]);
         let dash = s.style.edge_dash.as_ref().map_or(0, |d| d[e]);
@@ -2085,7 +2116,8 @@ pub fn build_draw_list(s: &Session, cam: &ViewCam, size: V2, hi: &Highlight, out
         if p.x < -r || p.y < -r || p.x > size.x + r || p.y > size.y + r {
             continue;
         }
-        let c = s.style.node_rgb[i];
+        let layer = s.node_layer(i);
+        let c = layer.and_then(|l| l.colour).unwrap_or(s.style.node_rgb[i]);
         let mut alpha: f32 = 1.0;
         let mut ring = false;
         if let (true, Some(ci)) = (visible, &s.change_info) {
@@ -2112,6 +2144,12 @@ pub fn build_draw_list(s: &Session, cam: &ViewCam, size: V2, hi: &Highlight, out
             alpha = alpha.min(0.1);
         }
         alpha *= depth_k(depth, 0.35);
+        if let Some(l) = layer {
+            alpha *= l.opacity;
+            if alpha <= 0.0 {
+                continue;
+            }
+        }
         let shape = s.style.node_shape.as_ref().map_or(0, |v| v[i]);
         let rgba = [c[0], c[1], c[2], (alpha * 255.0) as u8];
         let mut solid = Vec::new();
@@ -2286,7 +2324,7 @@ pub fn pick_node(s: &Session, cam: &ViewCam, size: V2, p: V2) -> Option<usize> {
     let proj = s.projector(cam, size);
     let mut best: Option<(usize, f32, f32)> = None; // index, pixel distance, depth
     for i in 0..s.g.n() {
-        if !s.vis[i] || s.section_hides(i) {
+        if !s.vis[i] || s.section_hides(i) || s.node_locked(i) || s.node_layer(i).is_some_and(|l| l.opacity <= 0.0) {
             continue;
         }
         let Some((sp, scale, depth)) = proj.at(s, i) else { continue };
@@ -2318,7 +2356,7 @@ pub fn pick_edge(s: &Session, cam: &ViewCam, size: V2, p: V2) -> Option<usize> {
     let mut best: Option<(usize, f32, f32)> = None; // index, pixel distance, depth
     for (e, &(a, b)) in s.g.edges.iter().enumerate() {
         let (a, b) = (a as usize, b as usize);
-        if !s.vis[a] || !s.vis[b] || !s.edge_passes(e) || s.section_hides(a) || s.section_hides(b) {
+        if !s.vis[a] || !s.vis[b] || !s.edge_passes(e) || s.section_hides(a) || s.section_hides(b) || s.edge_layer_off(e) || s.edge_locked(e) {
             continue;
         }
         let (Some((pa, _, da)), Some((pb, _, db))) = (proj.at(s, a), proj.at(s, b)) else { continue };

@@ -53,6 +53,8 @@ pub struct ProjectFile {
     pub tours: Vec<crate::walk::Tour>,
     /// The time bar.
     pub time: crate::timebar::TimeSettings,
+    /// Layers of nodes and edges.
+    pub layers: Vec<crate::layers::Layer>,
     pub layout: LayoutSettings,
     pub filter: FilterState,
     pub change: crate::changes::ChangeSettings,
@@ -87,6 +89,7 @@ impl Default for ProjectFile {
             views: vec![],
             tours: vec![],
             time: Default::default(),
+            layers: vec![],
             layout: LayoutSettings::default(),
             filter: FilterState::default(),
             change: Default::default(),
@@ -170,6 +173,7 @@ impl App {
             views: self.views.clone(),
             tours: self.tours.clone(),
             time: s.time.clone(),
+            layers: s.layers.clone(),
             layout: s.layout.clone(),
             filter: s.filter.clone(),
             change: s.change.clone(),
@@ -242,6 +246,8 @@ impl App {
         self.views.clear();
         self.tours.clear();
         self.s.time = Default::default();
+        self.s.layers.clear();
+        self.s.layers_version += 1;
         self.s.edge_attrs.clear();
         self.s.clear_geometry();
         self.s.clear_all();
@@ -347,6 +353,8 @@ impl App {
         self.views = pf.views.clone();
         self.tours = pf.tours.clone();
         self.s.time = pf.time.clone();
+        self.s.layers = pf.layers.clone();
+        self.s.layers_version += 1;
         self.s.layout = pf.layout.clone();
         self.s.filter = pf.filter.clone();
         self.s.change = pf.change.clone();

@@ -31,6 +31,7 @@ mod shapes;
 mod style;
 mod subgraph;
 mod table;
+mod layers;
 mod theme;
 mod timebar;
 
