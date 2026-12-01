@@ -145,11 +145,12 @@ waves). Clicking other nodes does not end the walk; the arrow keys go on from an
 next, and the view follows when the walk reaches the edge of the screen.
 
 **Layers** — a small rounded panel at the top right of the graph (minimised it is only a pill, "2 layers").
-The data opened first is a layer of its own, named after its file. The page icon adds **files as a new layer**: an
-edges file, a nodes file, or both (CSV or JSON), drawn in the same graph. Each file's nodes stay its own: ids from a
+The data opened first is a layer of its own, named after its file. The page icon opens **New layer**, with a slot
+for the layer's **edges file** and one for its **nodes file** (CSV, or one JSON graph file for both); the layer is
+drawn in the same graph. A layer missing one of its two files says so under its row, with a button to add it; the
+layer's files can be changed later from its transparency settings (*Files…*) or its right-click menu. Each file's nodes stay its own: ids from a
 layer's files get the layer's name in front (`pipes:V12`), so equal ids in two files are two nodes. Columns of the
-same name in different files are one attribute. Right-click a layer ▸ *Add a file to this layer…* adds its nodes file
-(or edges file) later; deleting a layer of files takes them out of the graph.
+same name in different files are one attribute. Deleting a layer of files takes them out of the graph.
 **+** makes a layer from the selected nodes and edges (and the edges between the selected nodes); each layer's row
 has an eye to switch it off and on, a lock (locked nodes and edges cannot be clicked, box-selected or dragged on the
 graph), its transparency and an optional single colour for all its nodes and edges, and a bin. Double-click a name to

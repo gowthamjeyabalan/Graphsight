@@ -324,7 +324,7 @@ impl App {
                         if icon_button(ui, Icon::Minimise, false, "Minimise").clicked() {
                             self.layers_open = false;
                         }
-                        if icon_button(ui, Icon::Files, false, "Add files as a new layer: an edges file, a nodes file, or both (their nodes stay apart from every other file's)").clicked() {
+                        if icon_button(ui, Icon::Files, false, "New layer from files: its edges file and its nodes file (their nodes stay apart from every other file's)").clicked() {
                             pick_files = true;
                         }
                         let tip = if some { "New layer from the selected nodes and edges (and the edges between them)" } else { "New empty layer (select nodes first to fill it)" };
@@ -339,6 +339,15 @@ impl App {
                 for k in 0..n {
                     let (n_nodes, n_edges) = self.s.layer_ix.counts.get(k).copied().unwrap_or_default();
                     let files = self.layer_file_names(&self.s.layers[k]);
+                    // a layer of files: has it its edges file and its nodes file?
+                    let has = {
+                        let l = &self.s.layers[k];
+                        if l.base {
+                            Some((self.s.edge_src.is_some(), self.s.node_src.is_some()))
+                        } else {
+                            self.s.layer_files.iter().find(|f| f.uid == l.uid && l.uid != 0).map(|f| (f.edges.is_some(), f.nodes.is_some()))
+                        }
+                    };
                     let editing = self.layer_edit == Some(k);
                     let renaming = self.layer_rename == Some(k);
                     let l = &mut self.s.layers[k];
@@ -376,7 +385,7 @@ impl App {
                                 actions.push((k, RowAction::Rename));
                             }
                             resp.context_menu(|ui| {
-                                if ui.button("Add a file to this layer…").on_hover_text("An edges or nodes file (for the first data opened, it replaces that file)").clicked() {
+                                if ui.button("Layer files (edges, nodes)…").on_hover_text("Choose or change the layer's edges file and nodes file").clicked() {
                                     actions.push((k, RowAction::AddFiles));
                                     ui.close();
                                 }
@@ -407,8 +416,27 @@ impl App {
                             }
                         });
                     });
+                    // a missing file of the two, one click away
+                    if let Some((e, nn)) = has.filter(|&(e, nn)| !(e && nn)) {
+                        ui.horizontal(|ui| {
+                            ui.add_space(46.0);
+                            let what = if !e { "No edges file" } else { "No nodes file" };
+                            ui.weak(if !e && !nn { "No files" } else { what });
+                            if ui.small_button(if !e { "+ edges file" } else { "+ nodes file" }).clicked() {
+                                actions.push((k, RowAction::AddFiles));
+                            }
+                        });
+                    }
                     if editing {
                         ui.indent(("layer_edit", k), |ui| {
+                            if has.is_some() {
+                                ui.horizontal(|ui| {
+                                    ui.weak(if files.is_empty() { "No files".to_string() } else { files.join(", ") });
+                                    if ui.small_button("Files…").on_hover_text("The layer's edges file and nodes file").clicked() {
+                                        actions.push((k, RowAction::AddFiles));
+                                    }
+                                });
+                            }
                             ui.horizontal(|ui| {
                                 ui.weak("Opacity");
                                 ui.add(egui::Slider::new(&mut l.opacity, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
@@ -442,7 +470,7 @@ impl App {
             }
         }
         if pick_files {
-            self.pick_layer_files(None);
+            self.open_layer_dialog(None);
         }
         for (k, a) in actions {
             match a {
@@ -460,7 +488,7 @@ impl App {
                         self.s.layers[k].uid = uid;
                         uid
                     };
-                    self.pick_layer_files(Some(into));
+                    self.open_layer_dialog(Some(into));
                 }
                 RowAction::Rename => self.layer_rename = Some(k),
                 RowAction::EndRename => self.layer_rename = None,
@@ -606,33 +634,113 @@ pub fn file_stem(name: &str) -> String {
     std::path::Path::new(name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| name.to_string())
 }
 
+/// The window for a layer's two files, the edges file and the nodes file: for a new layer (`into` None), or for the
+/// files of a layer (its uid; 0 for the data first opened). `*_now` are the files it has, the others those chosen.
+pub struct LayerDialog {
+    pub into: Option<u64>,
+    pub name: String,
+    pub edges: Option<std::path::PathBuf>,
+    pub nodes: Option<std::path::PathBuf>,
+    pub edges_now: Option<String>,
+    pub nodes_now: Option<String>,
+}
+
 impl App {
-    /// Ask for files and add them as a new layer (`into` None), or to a layer's files (its uid; 0 for the data first
-    /// opened).
-    pub fn pick_layer_files(&mut self, into: Option<u64>) {
-        let d = rfd::FileDialog::new().add_filter("Tables and graphs", &["csv", "tsv", "txt", "json"]).set_title("Files for the layer: an edges file, a nodes file, or both");
-        if let Some(paths) = d.pick_files() {
-            self.add_layer_files(paths, into);
+    /// Open the window for a new layer's files (`into` None) or a layer's files.
+    pub fn open_layer_dialog(&mut self, into: Option<u64>) {
+        let (edges_now, nodes_now) = match into {
+            Some(0) => (self.s.edge_src.as_ref().map(|s| s.name.clone()), self.s.node_src.as_ref().map(|s| s.name.clone())),
+            Some(u) => match self.s.layer_files.iter().find(|f| f.uid == u) {
+                Some(f) => (f.edges.as_ref().map(|s| s.name.clone()), f.nodes.as_ref().map(|s| s.name.clone())),
+                None => (None, None),
+            },
+            None => (None, None),
+        };
+        self.layer_dialog = Some(LayerDialog { into, name: String::new(), edges: None, nodes: None, edges_now, nodes_now });
+    }
+
+    /// The layer files window, while it is open.
+    pub fn layer_dialog_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut d) = self.layer_dialog.take() else { return };
+        let new = d.into.is_none();
+        let title = if new { "New layer" } else { "Layer files" };
+        let mut done = false;
+        let mut cancel = false;
+        egui::Window::new(title).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.set_width(380.0);
+            if new {
+                ui.horizontal(|ui| {
+                    ui.label("Name");
+                    ui.add(egui::TextEdit::singleline(&mut d.name).hint_text("named after the edges file").desired_width(f32::INFINITY));
+                });
+                ui.add_space(4.0);
+            }
+            ui.weak("A graph is an edges file and a nodes file; a JSON graph file carries both.");
+            ui.add_space(6.0);
+            let pick = |title: &str| rfd::FileDialog::new().add_filter("Tables and graphs", &["csv", "tsv", "txt", "json"]).set_title(title).pick_file();
+            for (label, what, chosen, now) in [("Edges file", "source, target, …", &mut d.edges, &d.edges_now), ("Nodes file", "id, attributes, …", &mut d.nodes, &d.nodes_now)] {
+                ui.label(crate::theme::semibold(label));
+                ui.horizontal(|ui| {
+                    let shown = chosen.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string()).or_else(|| now.clone());
+                    match (&shown, chosen.is_some()) {
+                        (Some(n), true) => ui.label(egui::RichText::new(n).color(Color32::from_rgb(10, 132, 255))),
+                        (Some(n), false) => ui.label(n),
+                        (None, _) => ui.weak(format!("none ({what})")),
+                    };
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(if shown.is_some() { "Change…" } else { "Choose…" }).clicked() {
+                            if let Some(p) = pick(&format!("{label} for the layer ({what})")) {
+                                *chosen = Some(p);
+                            }
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let ready = d.edges.is_some() || d.nodes.is_some();
+                if ui.add_enabled(ready, egui::Button::new(if new { "Add layer" } else { "Use these files" })).clicked() {
+                    done = true;
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                }
+            });
+        });
+        if done {
+            let mut files = Vec::new();
+            if let Some(p) = d.edges.take() {
+                files.push((p, crate::app::PendKindHint::Edges));
+            }
+            if let Some(p) = d.nodes.take() {
+                files.push((p, crate::app::PendKindHint::Nodes));
+            }
+            let name = Some(d.name.trim().to_string()).filter(|n| !n.is_empty());
+            self.add_layer_files(files, d.into, name);
+        } else if !cancel {
+            self.layer_dialog = Some(d);
         }
     }
 
-    /// Read files into a layer: a new one named after the first file (`into` None), the layer with these files (its
-    /// uid), or the data first opened (0). Each is read as edges or nodes by its columns; one that is not clear opens
-    /// the import window.
-    pub fn add_layer_files(&mut self, paths: Vec<std::path::PathBuf>, into: Option<u64>) {
-        if paths.is_empty() {
+    /// Read files into a layer: a new one (`into` None; named `name`, or after the first file), the layer with these
+    /// files (its uid), or the data first opened (0). Each is read as the edges or the nodes file it was chosen as;
+    /// one whose columns are not clear opens the import window.
+    pub fn add_layer_files(&mut self, files: Vec<(std::path::PathBuf, crate::app::PendKindHint)>, into: Option<u64>, name: Option<String>) {
+        use crate::app::PendKindHint;
+        if files.is_empty() {
             return;
         }
         if into == Some(0) {
-            for p in paths {
-                self.load_path(p, None);
+            for (p, hint) in files {
+                self.load_path(p, Some(hint));
             }
             return;
         }
         let uid = match into {
             Some(u) => u,
             None => {
-                let name = file_stem(&paths[0].file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
+                let name = name.unwrap_or_else(|| file_stem(&files[0].0.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()));
                 let name = (1..).map(|k| if k == 1 { name.clone() } else { format!("{name} {k}") }).find(|n| !self.s.layers.iter().any(|l| &l.name == n)).unwrap();
                 let uid = self.s.layer_files.iter().map(|f| f.uid).chain(self.s.layers.iter().map(|l| l.uid)).max().unwrap_or(0) + 1;
                 let key = self.s.new_key(&name);
@@ -642,7 +750,7 @@ impl App {
             }
         };
         let mut errors = Vec::new();
-        for path in paths {
+        for (path, hint) in files {
             let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
             let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
             if ext == "json" || ext == "geojson" {
@@ -652,10 +760,10 @@ impl App {
                         let mut em = crate::data::auto_edge_mapping(&j.edges);
                         em.directed = j.directed.unwrap_or(false);
                         f.edges = Some(TableSrc { name: name.clone(), path: Some(path.clone()), table: j.edges, mapping: em });
-                        f.nodes = j.nodes.map(|t| {
+                        if let Some(t) = j.nodes {
                             let m = crate::data::auto_node_mapping(&t);
-                            TableSrc { name: name.clone(), path: Some(path.clone()), table: t, mapping: m }
-                        });
+                            f.nodes = Some(TableSrc { name: name.clone(), path: Some(path.clone()), table: t, mapping: m });
+                        }
                     }
                     Err(e) => errors.push(format!("{e:#}")),
                 }
@@ -668,9 +776,13 @@ impl App {
                     continue;
                 }
             };
-            let edges = crate::data::looks_like_edges(&table);
-            let confident = edges || table.headers.iter().any(|h| ["id", "node", "name", "key", "node_id", "nodeid", "label", "vertex"].contains(&h.to_lowercase().as_str()));
-            let kind = if edges { crate::app::PendKind::Edges(crate::data::auto_edge_mapping(&table)) } else { crate::app::PendKind::Nodes(crate::data::auto_node_mapping(&table)) };
+            let (kind, confident) = match hint {
+                PendKindHint::Edges => (crate::app::PendKind::Edges(crate::data::auto_edge_mapping(&table)), crate::data::looks_like_edges(&table)),
+                PendKindHint::Nodes => {
+                    let sure = table.headers.iter().any(|h| ["id", "node", "name", "key", "node_id", "nodeid", "label", "vertex"].contains(&h.to_lowercase().as_str()));
+                    (crate::app::PendKind::Nodes(crate::data::auto_node_mapping(&table)), sure)
+                }
+            };
             let p = crate::app::Pending { name, path: Some(path.clone()), table, kind, layer: Some(uid) };
             if confident || self.pending.is_some() {
                 self.put_in_layer(p);

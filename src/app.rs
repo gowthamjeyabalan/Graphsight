@@ -73,6 +73,8 @@ pub struct App {
     pub layers_open: bool,
     pub layer_rename: Option<usize>,
     pub layer_edit: Option<usize>,
+    /// The window for a layer's edges file and nodes file.
+    pub layer_dialog: Option<crate::layers::LayerDialog>,
     pub focus_mode: Option<crate::explore::FocusMode>,
     /// Downstream waves, routes and bottlenecks (Query tab).
     pub explore: crate::explore::ExploreState,
@@ -226,6 +228,7 @@ impl App {
             layers_open: false,
             layer_rename: None,
             layer_edit: None,
+            layer_dialog: None,
             focus_mode: None,
             explore: Default::default(),
             tours: vec![],
@@ -741,6 +744,7 @@ impl App {
         self.settings_dialog(ctx);
         self.workspace_dialog(ctx);
         self.name_dialog(ctx);
+        self.layer_dialog_ui(ctx);
         // import / remap dialog
         let mut commit = false;
         let mut cancel = false;
@@ -2534,7 +2538,20 @@ f 2 4 8 6
         let mut h = Harness::new();
         h.app.load_path(dir.join("main.csv"), Some(PendKindHint::Edges));
         h.frames(2);
-        h.app.add_layer_files(vec![dir.join("pipes.csv"), dir.join("pipe nodes.csv")], None);
+        // the edges file first: a layer with no nodes file says so
+        h.app.add_layer_files(vec![(dir.join("pipes.csv"), PendKindHint::Edges)], None, Some("pipes".into()));
+        h.frames(2);
+        assert_eq!(h.app.s.layer_ix.counts[1], (3, 2), "pipes:a, pipes:x, pipes:y from the edges");
+        h.app.layers_open = true;
+        h.frames(2);
+        assert!(h.last_texts.iter().any(|t| t.0 == "No nodes file"), "{:?}", h.last_texts);
+        // then its nodes file, to the same layer; the window draws
+        let uid = h.app.s.layers[1].uid;
+        h.app.open_layer_dialog(Some(uid));
+        h.frames(2);
+        assert!(h.last_texts.iter().any(|t| t.0 == "Layer files") && h.last_texts.iter().any(|t| t.0 == "pipes.csv"), "{:?}", h.last_texts);
+        h.app.layer_dialog = None;
+        h.app.add_layer_files(vec![(dir.join("pipe nodes.csv"), PendKindHint::Nodes)], Some(uid), None);
         h.frames(2);
         let s = &h.app.s;
         // a, b, c from the main file; pipes:a, pipes:x, pipes:y, pipes:z from the layer's files
