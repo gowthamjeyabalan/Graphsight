@@ -331,12 +331,12 @@ impl App {
             }
             if remap_edges {
                 if let Some(src) = &self.s.edge_src {
-                    self.pending = Some(Pending { name: src.name.clone(), path: src.path.clone(), table: src.table.clone(), kind: PendKind::Edges(src.mapping.clone()) });
+                    self.pending = Some(Pending { name: src.name.clone(), path: src.path.clone(), table: src.table.clone(), kind: PendKind::Edges(src.mapping.clone()), layer: None });
                 }
             }
             if remap_nodes {
                 if let Some(src) = &self.s.node_src {
-                    self.pending = Some(Pending { name: src.name.clone(), path: src.path.clone(), table: src.table.clone(), kind: PendKind::Nodes(src.mapping.clone()) });
+                    self.pending = Some(Pending { name: src.name.clone(), path: src.path.clone(), table: src.table.clone(), kind: PendKind::Nodes(src.mapping.clone()), layer: None });
                 }
             }
             if remove_edges {

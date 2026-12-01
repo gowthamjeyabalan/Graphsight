@@ -634,6 +634,11 @@ pub struct Session {
     pub layers: Vec<crate::layers::Layer>,
     pub layers_version: u64,
     pub layer_ix: crate::layers::LayerIndex,
+    /// Files added as layers, and which layer's files (uid; 0 for the data first opened) each node and edge came
+    /// from (empty when there are no such files).
+    pub layer_files: Vec<crate::layers::LayerFiles>,
+    pub node_origin: Vec<u64>,
+    pub edge_origin: Vec<u64>,
     time_key: Option<(String, usize, usize)>,
     time_vals: Vec<f64>,
     /// Solids from an OBJ file, the settings for them, which solid each node has, and how many matched.
@@ -696,6 +701,9 @@ impl Default for Session {
             layers: vec![],
             layers_version: 0,
             layer_ix: Default::default(),
+            layer_files: vec![],
+            node_origin: vec![],
+            edge_origin: vec![],
             geo: None,
             geo_set: Default::default(),
             geo_node: vec![],
@@ -741,6 +749,7 @@ impl Session {
     pub fn clear_all(&mut self) {
         self.edge_src = None;
         self.node_src = None;
+        self.layer_files.clear();
         self.preset.clear();
         self.rebuild();
     }
@@ -749,10 +758,18 @@ impl Session {
     pub fn rebuild(&mut self) {
         // positions of the nodes we already know (borrowed names: no copy of every id)
         let old: HashMap<&str, V2> = self.g.ids.iter().map(|s| s.as_str()).zip(self.pos.iter().copied()).collect();
-        let g = build_graph(
-            self.edge_src.as_ref().map(|s| (&s.table, &s.mapping)),
-            self.node_src.as_ref().map(|s| (&s.table, &s.mapping)),
-        );
+        // with files added as layers, every file's tables are merged first
+        let (g, node_origin, edge_origin) = if self.layer_files.is_empty() {
+            let g = build_graph(self.edge_src.as_ref().map(|s| (&s.table, &s.mapping)), self.node_src.as_ref().map(|s| (&s.table, &s.mapping)));
+            (g, vec![], vec![])
+        } else {
+            let m = crate::layers::merge_tables(self.edge_src.as_ref(), self.node_src.as_ref(), &self.layer_files);
+            let g = build_graph(m.edges.as_ref().map(|(t, mm)| (t, mm)), m.nodes.as_ref().map(|(t, mm)| (t, mm)));
+            let node_origin = g.ids.iter().map(|id| m.node_origin.get(id).copied().unwrap_or(0)).collect();
+            (g, node_origin, m.edge_origin)
+        };
+        self.node_origin = node_origin;
+        self.edge_origin = edge_origin;
         let n = g.n();
         let mut pos = initial_spiral(n);
         let mut known = 0usize;
@@ -775,6 +792,8 @@ impl Session {
         let first_time = known * 2 < n;
         self.g = g;
         self.time_key = None;
+        self.sync_base_layer();
+        self.layers_version += 1;
         crate::edgeattr::apply(&mut self.g, &self.edge_attrs);
         self.rematch_geometry();
         self.pos = pos;

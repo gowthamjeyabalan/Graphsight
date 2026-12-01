@@ -1,9 +1,12 @@
 //! Layers: sets of nodes and edges shown or hidden together, locked so they cannot be picked on the graph, faded,
-//! or drawn in one colour. A node or edge is in one layer at most; what is in none is drawn as usual. They are
-//! handled in a small rounded panel at the top right of the graph, which can be minimised to a pill.
+//! or drawn in one colour. A layer is the data first opened, the files added as a layer (an edges file, a nodes file
+//! or both, kept apart from every other file's nodes), or nodes and edges picked on the graph. A node or edge is in
+//! one layer at most; what is in none is drawn as usual. They are handled in a small rounded panel at the top right
+//! of the graph, which can be minimised to a pill.
 
 use crate::app::App;
-use crate::model::Session;
+use crate::data::{EdgeMapping, NodeMapping, RawTable, Rows};
+use crate::model::{Session, TableSrc};
 use crate::theme::UiExt;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use serde::{Deserialize, Serialize};
@@ -26,12 +29,126 @@ pub struct Layer {
     /// The nodes, by id, and the edges, by the ids of their ends (source, target).
     pub nodes: Vec<String>,
     pub edges: Vec<[String; 2]>,
+    /// The layer of the data first opened (File ▸ Open).
+    pub base: bool,
+    /// The layer's own files (`Session::layer_files`), when it has some; 0 when it has none.
+    pub uid: u64,
 }
 
 impl Default for Layer {
     fn default() -> Self {
-        Layer { name: String::new(), visible: true, locked: false, opacity: 1.0, colour: None, nodes: vec![], edges: vec![] }
+        Layer { name: String::new(), visible: true, locked: false, opacity: 1.0, colour: None, nodes: vec![], edges: vec![], base: false, uid: 0 }
     }
+}
+
+/// The files of a layer: an edges table, a nodes table, or both. Their node ids are kept apart from every other
+/// file's by `key` in front of them ("Pipes:V12").
+pub struct LayerFiles {
+    pub uid: u64,
+    pub key: String,
+    pub edges: Option<TableSrc<EdgeMapping>>,
+    pub nodes: Option<TableSrc<NodeMapping>>,
+}
+
+/// The tables of the data first opened and of every layer's files, merged into one edges table and one nodes table,
+/// with which layer (its uid; 0 for the data first opened) each edge and each node came from. Columns of the same
+/// name are one column; a cell a file does not have is empty.
+pub struct Merged {
+    pub edges: Option<(RawTable, EdgeMapping)>,
+    pub nodes: Option<(RawTable, NodeMapping)>,
+    pub edge_origin: Vec<u64>,
+    pub node_origin: HashMap<String, u64>,
+}
+
+pub fn merge_tables(base_e: Option<&TableSrc<EdgeMapping>>, base_n: Option<&TableSrc<NodeMapping>>, extra: &[LayerFiles]) -> Merged {
+    // the merged table's own columns; a file's column of the same name gets a "_" added
+    fn place(headers: &mut Vec<String>, name: &str, reserved: &[&str]) -> usize {
+        let name = if reserved.contains(&name) { format!("{name}_") } else { name.to_string() };
+        match headers.iter().position(|h| *h == name) {
+            Some(k) => k,
+            None => {
+                headers.push(name);
+                headers.len() - 1
+            }
+        }
+    }
+    let mut edge_origin = Vec::new();
+    let mut node_origin: HashMap<String, u64> = HashMap::new();
+    let prefix = |key: &str, id: &str| if key.is_empty() { id.to_string() } else { format!("{key}:{id}") };
+
+    // edges
+    let e_parts: Vec<(u64, &str, &TableSrc<EdgeMapping>)> = base_e.map(|s| (0u64, "", s)).into_iter().chain(extra.iter().filter_map(|f| f.edges.as_ref().map(|s| (f.uid, f.key.as_str(), s)))).collect();
+    let edges = (!e_parts.is_empty()).then(|| {
+        let any_weight = e_parts.iter().any(|p| p.2.mapping.weight.is_some());
+        let mut headers: Vec<String> = vec!["source".into(), "target".into(), "_direction".into()];
+        if any_weight {
+            headers.push("_weight".into());
+        }
+        let reserved = ["source", "target", "_direction", "_weight"];
+        let cols: Vec<Vec<Option<usize>>> = e_parts
+            .iter()
+            .map(|(_, _, s)| s.table.headers.iter().enumerate().map(|(ci, h)| (ci != s.mapping.src && ci != s.mapping.dst).then(|| place(&mut headers, h, &reserved))).collect())
+            .collect();
+        let mut rows = Rows::new(headers.len());
+        for ((uid, key, s), cols) in e_parts.iter().zip(&cols) {
+            let m = &s.mapping;
+            for r in s.table.rows.iter() {
+                let (a, b) = (r[m.src].trim(), r[m.dst].trim());
+                if a.is_empty() || b.is_empty() {
+                    continue;
+                }
+                let mut cells = vec![String::new(); headers.len()];
+                cells[0] = prefix(key, a);
+                cells[1] = prefix(key, b);
+                let dir = m.dir_col.and_then(|c| r.get(c)).and_then(crate::data::parse_direction).unwrap_or(m.directed);
+                cells[2] = if dir { "directed" } else { "undirected" }.into();
+                if let Some(w) = m.weight.and_then(|c| r.get(c)) {
+                    cells[3] = w.to_string();
+                }
+                for (ci, to) in cols.iter().enumerate() {
+                    if let (Some(to), Some(v)) = (to, r.get(ci)) {
+                        cells[*to] = v.to_string();
+                    }
+                }
+                node_origin.entry(cells[0].clone()).or_insert(*uid);
+                node_origin.entry(cells[1].clone()).or_insert(*uid);
+                rows.push_row(cells);
+                edge_origin.push(*uid);
+            }
+        }
+        rows.finish();
+        let mapping = EdgeMapping { src: 0, dst: 1, weight: any_weight.then_some(3), directed: false, dir_col: Some(2) };
+        (RawTable { headers, rows }, mapping)
+    });
+
+    // nodes
+    let n_parts: Vec<(u64, &str, &TableSrc<NodeMapping>)> = base_n.map(|s| (0u64, "", s)).into_iter().chain(extra.iter().filter_map(|f| f.nodes.as_ref().map(|s| (f.uid, f.key.as_str(), s)))).collect();
+    let nodes = (!n_parts.is_empty()).then(|| {
+        let mut headers: Vec<String> = vec!["id".into()];
+        let reserved = ["id"];
+        let cols: Vec<Vec<Option<usize>>> = n_parts.iter().map(|(_, _, s)| s.table.headers.iter().enumerate().map(|(ci, h)| (ci != s.mapping.id).then(|| place(&mut headers, h, &reserved))).collect()).collect();
+        let mut rows = Rows::new(headers.len());
+        for ((uid, key, s), cols) in n_parts.iter().zip(&cols) {
+            for r in s.table.rows.iter() {
+                let id = r[s.mapping.id].trim();
+                if id.is_empty() {
+                    continue;
+                }
+                let mut cells = vec![String::new(); headers.len()];
+                cells[0] = prefix(key, id);
+                for (ci, to) in cols.iter().enumerate() {
+                    if let (Some(to), Some(v)) = (to, r.get(ci)) {
+                        cells[*to] = v.to_string();
+                    }
+                }
+                node_origin.insert(cells[0].clone(), *uid);
+                rows.push_row(cells);
+            }
+        }
+        rows.finish();
+        (RawTable { headers, rows }, NodeMapping { id: 0 })
+    });
+    Merged { edges, nodes, edge_origin, node_origin }
 }
 
 /// Which layer each node and edge is in (`NONE` for none), and how many of each every layer has.
@@ -55,6 +172,28 @@ impl Session {
         let mut edge = vec![NONE; g.edges.len()];
         let mut counts = vec![(0usize, 0usize); self.layers.len()];
         if !self.layers.is_empty() {
+            // what came from each layer's files, or from the data first opened
+            for (k, l) in self.layers.iter().enumerate() {
+                let origin = if l.base {
+                    Some(0)
+                } else if l.uid != 0 && self.layer_files.iter().any(|f| f.uid == l.uid) {
+                    Some(l.uid)
+                } else {
+                    None
+                };
+                let Some(o) = origin else { continue };
+                for (i, slot) in node.iter_mut().enumerate() {
+                    if self.node_origin.get(i).copied().unwrap_or(0) == o {
+                        *slot = k as u16;
+                    }
+                }
+                for (e, slot) in edge.iter_mut().enumerate() {
+                    if self.edge_origin.get(e).copied().unwrap_or(0) == o {
+                        *slot = k as u16;
+                    }
+                }
+            }
+            // nodes and edges picked on the graph
             for (k, l) in self.layers.iter().enumerate() {
                 for id in &l.nodes {
                     if let Some(&i) = g.index.get(id) {
@@ -159,6 +298,7 @@ impl App {
         let some = self.s.sel_count > 0 || !self.s.sel_edges.is_empty();
         let mut changed = false;
         let mut add = false;
+        let mut pick_files = false;
         let mut remove = None;
         let mut actions: Vec<(usize, RowAction)> = Vec::new();
         egui::Area::new(egui::Id::unique("layers_panel")).pivot(Align2::RIGHT_TOP).fixed_pos(anchor).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
@@ -184,17 +324,21 @@ impl App {
                         if icon_button(ui, Icon::Minimise, false, "Minimise").clicked() {
                             self.layers_open = false;
                         }
-                        let tip = if some { "New layer with the selected nodes and edges (and the edges between them)" } else { "New empty layer (select nodes first to fill it)" };
+                        if icon_button(ui, Icon::Files, false, "Add files as a new layer: an edges file, a nodes file, or both (their nodes stay apart from every other file's)").clicked() {
+                            pick_files = true;
+                        }
+                        let tip = if some { "New layer from the selected nodes and edges (and the edges between them)" } else { "New empty layer (select nodes first to fill it)" };
                         if icon_button(ui, Icon::Plus, false, tip).clicked() {
                             add = true;
                         }
                     });
                 });
                 if n == 0 {
-                    ui.weak("Select nodes and press + to put them in a layer.");
+                    ui.weak("Add files as a layer, or select nodes and press +.");
                 }
                 for k in 0..n {
                     let (n_nodes, n_edges) = self.s.layer_ix.counts.get(k).copied().unwrap_or_default();
+                    let files = self.layer_file_names(&self.s.layers[k]);
                     let editing = self.layer_edit == Some(k);
                     let renaming = self.layer_rename == Some(k);
                     let l = &mut self.s.layers[k];
@@ -226,11 +370,16 @@ impl App {
                         } else {
                             let text = if l.visible { egui::RichText::new(&l.name) } else { egui::RichText::new(&l.name).weak() };
                             let resp = ui.allocate_ui_with_layout(Vec2::new(name_w, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Label::new(text).truncate().sense(Sense::click()))).inner;
-                            let resp = resp.on_hover_text(format!("{n_nodes} {} · {n_edges} {}\nDouble-click to rename; right-click for more", if n_nodes == 1 { "node" } else { "nodes" }, if n_edges == 1 { "edge" } else { "edges" }));
+                            let from = if files.is_empty() { String::new() } else { format!("\nFrom {}", files.join(", ")) };
+                            let resp = resp.on_hover_text(format!("{n_nodes} {} · {n_edges} {}{from}\nDouble-click to rename; right-click for more", if n_nodes == 1 { "node" } else { "nodes" }, if n_edges == 1 { "edge" } else { "edges" }));
                             if resp.double_clicked() {
                                 actions.push((k, RowAction::Rename));
                             }
                             resp.context_menu(|ui| {
+                                if ui.button("Add a file to this layer…").on_hover_text("An edges or nodes file (for the first data opened, it replaces that file)").clicked() {
+                                    actions.push((k, RowAction::AddFiles));
+                                    ui.close();
+                                }
                                 if ui.add_enabled(some, egui::Button::new("Add the selection")).on_hover_text("Takes it out of any other layer").clicked() {
                                     actions.push((k, RowAction::AddSelection));
                                     ui.close();
@@ -248,7 +397,8 @@ impl App {
                             });
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if icon_button(ui, Icon::Trash, false, "Delete the layer (its nodes and edges stay)").clicked() {
+                            let tip = if files.is_empty() { "Delete the layer (its nodes and edges stay)" } else { "Delete the layer and take its files out of the graph" };
+                            if icon_button(ui, Icon::Trash, false, tip).clicked() {
                                 remove = Some(k);
                             }
                             let faded = l.opacity < 0.999 || l.colour.is_some();
@@ -291,8 +441,27 @@ impl App {
                 self.s.layers_changed();
             }
         }
+        if pick_files {
+            self.pick_layer_files(None);
+        }
         for (k, a) in actions {
             match a {
+                RowAction::AddFiles => {
+                    let Some(l) = self.s.layers.get(k) else { continue };
+                    let into = if l.base {
+                        0
+                    } else if l.uid != 0 && self.s.layer_files.iter().any(|f| f.uid == l.uid) {
+                        l.uid
+                    } else {
+                        // a layer of picked nodes gets files of its own
+                        let uid = self.s.layer_files.iter().map(|f| f.uid).chain(self.s.layers.iter().map(|l| l.uid)).max().unwrap_or(0) + 1;
+                        let key = self.s.new_key(&l.name.clone());
+                        self.s.layer_files.push(LayerFiles { uid, key, edges: None, nodes: None });
+                        self.s.layers[k].uid = uid;
+                        uid
+                    };
+                    self.pick_layer_files(Some(into));
+                }
                 RowAction::Rename => self.layer_rename = Some(k),
                 RowAction::EndRename => self.layer_rename = None,
                 RowAction::ToggleEdit => self.layer_edit = if self.layer_edit == Some(k) { None } else { Some(k) },
@@ -314,10 +483,22 @@ impl App {
             }
         }
         if let Some(k) = remove {
-            self.s.layers.remove(k);
+            let l = self.s.layers.remove(k);
             self.layer_edit = None;
             self.layer_rename = None;
             changed = true;
+            // a layer of files takes them out of the graph
+            let had_files = self.s.layer_files.iter().any(|f| f.uid == l.uid && l.uid != 0);
+            if l.base {
+                self.s.edge_src = None;
+                self.s.node_src = None;
+            }
+            if had_files {
+                self.s.layer_files.retain(|f| f.uid != l.uid);
+            }
+            if l.base || had_files {
+                self.rebuild();
+            }
         }
         if changed {
             self.s.layers_changed();
@@ -399,8 +580,139 @@ impl App {
     }
 }
 
+impl Session {
+    /// The data first opened is a layer, named after its file; without that data there is no such layer.
+    pub fn sync_base_layer(&mut self) {
+        let name = self.edge_src.as_ref().map(|s| s.name.clone()).or_else(|| self.node_src.as_ref().map(|s| s.name.clone()));
+        match name {
+            Some(name) if !self.layers.iter().any(|l| l.base) => {
+                self.layers.insert(0, Layer { name: file_stem(&name), base: true, ..Default::default() });
+            }
+            None => self.layers.retain(|l| !l.base),
+            _ => {}
+        }
+    }
+
+    /// A key for a new layer's files, from its name: letters and digits, not used by another layer.
+    fn new_key(&self, name: &str) -> String {
+        let base: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        let base = if base.is_empty() { "layer".to_string() } else { base };
+        (1..).map(|k| if k == 1 { base.clone() } else { format!("{base}{k}") }).find(|k| !self.layer_files.iter().any(|f| &f.key == k)).unwrap()
+    }
+}
+
+/// A file's name without its folder and extension.
+pub fn file_stem(name: &str) -> String {
+    std::path::Path::new(name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| name.to_string())
+}
+
+impl App {
+    /// Ask for files and add them as a new layer (`into` None), or to a layer's files (its uid; 0 for the data first
+    /// opened).
+    pub fn pick_layer_files(&mut self, into: Option<u64>) {
+        let d = rfd::FileDialog::new().add_filter("Tables and graphs", &["csv", "tsv", "txt", "json"]).set_title("Files for the layer: an edges file, a nodes file, or both");
+        if let Some(paths) = d.pick_files() {
+            self.add_layer_files(paths, into);
+        }
+    }
+
+    /// Read files into a layer: a new one named after the first file (`into` None), the layer with these files (its
+    /// uid), or the data first opened (0). Each is read as edges or nodes by its columns; one that is not clear opens
+    /// the import window.
+    pub fn add_layer_files(&mut self, paths: Vec<std::path::PathBuf>, into: Option<u64>) {
+        if paths.is_empty() {
+            return;
+        }
+        if into == Some(0) {
+            for p in paths {
+                self.load_path(p, None);
+            }
+            return;
+        }
+        let uid = match into {
+            Some(u) => u,
+            None => {
+                let name = file_stem(&paths[0].file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
+                let name = (1..).map(|k| if k == 1 { name.clone() } else { format!("{name} {k}") }).find(|n| !self.s.layers.iter().any(|l| &l.name == n)).unwrap();
+                let uid = self.s.layer_files.iter().map(|f| f.uid).chain(self.s.layers.iter().map(|l| l.uid)).max().unwrap_or(0) + 1;
+                let key = self.s.new_key(&name);
+                self.s.layer_files.push(LayerFiles { uid, key, edges: None, nodes: None });
+                self.s.layers.push(Layer { name, uid, ..Default::default() });
+                uid
+            }
+        };
+        let mut errors = Vec::new();
+        for path in paths {
+            let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if ext == "json" || ext == "geojson" {
+                match crate::data::read_json(&path) {
+                    Ok(j) => {
+                        let Some(f) = self.s.layer_files.iter_mut().find(|f| f.uid == uid) else { return };
+                        let mut em = crate::data::auto_edge_mapping(&j.edges);
+                        em.directed = j.directed.unwrap_or(false);
+                        f.edges = Some(TableSrc { name: name.clone(), path: Some(path.clone()), table: j.edges, mapping: em });
+                        f.nodes = j.nodes.map(|t| {
+                            let m = crate::data::auto_node_mapping(&t);
+                            TableSrc { name: name.clone(), path: Some(path.clone()), table: t, mapping: m }
+                        });
+                    }
+                    Err(e) => errors.push(format!("{e:#}")),
+                }
+                continue;
+            }
+            let table = match crate::data::read_csv(&path) {
+                Ok(t) => t,
+                Err(e) => {
+                    errors.push(format!("{e:#}"));
+                    continue;
+                }
+            };
+            let edges = crate::data::looks_like_edges(&table);
+            let confident = edges || table.headers.iter().any(|h| ["id", "node", "name", "key", "node_id", "nodeid", "label", "vertex"].contains(&h.to_lowercase().as_str()));
+            let kind = if edges { crate::app::PendKind::Edges(crate::data::auto_edge_mapping(&table)) } else { crate::app::PendKind::Nodes(crate::data::auto_node_mapping(&table)) };
+            let p = crate::app::Pending { name, path: Some(path.clone()), table, kind, layer: Some(uid) };
+            if confident || self.pending.is_some() {
+                self.put_in_layer(p);
+            } else {
+                self.pending = Some(p);
+            }
+        }
+        if !errors.is_empty() {
+            self.error = Some(errors.join("\n"));
+        }
+        self.layers_open = true;
+        self.rebuild();
+    }
+
+    /// An imported table into the layer it was read for.
+    pub fn put_in_layer(&mut self, p: crate::app::Pending) {
+        let Some(f) = self.s.layer_files.iter_mut().find(|f| Some(f.uid) == p.layer) else { return };
+        match p.kind {
+            crate::app::PendKind::Edges(m) => f.edges = Some(TableSrc { name: p.name, path: p.path, table: p.table, mapping: m }),
+            crate::app::PendKind::Nodes(m) => f.nodes = Some(TableSrc { name: p.name, path: p.path, table: p.table, mapping: m }),
+        }
+    }
+
+    /// The files a layer was read from, for its tooltip.
+    pub fn layer_file_names(&self, l: &Layer) -> Vec<String> {
+        if l.base {
+            return self.s.edge_src.iter().map(|s| s.name.clone()).chain(self.s.node_src.iter().map(|s| s.name.clone())).collect();
+        }
+        match self.s.layer_files.iter().find(|f| f.uid == l.uid && l.uid != 0) {
+            Some(f) => {
+                let mut v: Vec<String> = f.edges.iter().map(|s| s.name.clone()).chain(f.nodes.iter().map(|s| s.name.clone())).collect();
+                v.dedup();
+                v
+            }
+            None => vec![],
+        }
+    }
+}
+
 /// What a click on a layer's row asks for (done after the panel is drawn).
 enum RowAction {
+    AddFiles,
     Rename,
     EndRename,
     ToggleEdit,
@@ -419,6 +731,8 @@ enum Icon {
     Trash,
     Plus,
     Minimise,
+    /// A page with a plus: add files.
+    Files,
 }
 
 /// A 20-pixel icon button; `on` draws it in the accent colour.
@@ -481,6 +795,16 @@ fn icon_button(ui: &mut Ui, icon: Icon, on: bool, tip: &str) -> egui::Response {
         Icon::Plus => {
             p.line_segment([c + Vec2::new(-6.0, 0.0), c + Vec2::new(6.0, 0.0)], Stroke::new(1.6, ink));
             p.line_segment([c + Vec2::new(0.0, -6.0), c + Vec2::new(0.0, 6.0)], Stroke::new(1.6, ink));
+        }
+        Icon::Files => {
+            // a page with its corner folded
+            let (l, t, r, b) = (c.x - 5.0, c.y - 7.0, c.x + 4.0, c.y + 7.0);
+            p.add(egui::Shape::line(vec![Pos2::new(r - 3.5, t), Pos2::new(l, t), Pos2::new(l, b), Pos2::new(r, b), Pos2::new(r, t + 3.5), Pos2::new(r - 3.5, t), Pos2::new(r - 3.5, t + 3.5), Pos2::new(r, t + 3.5)], s));
+            // and a plus
+            let pc = c + Vec2::new(4.5, 3.5);
+            p.circle_filled(pc, 4.2, v.window_fill());
+            p.line_segment([pc + Vec2::new(-3.0, 0.0), pc + Vec2::new(3.0, 0.0)], Stroke::new(1.5, ink));
+            p.line_segment([pc + Vec2::new(0.0, -3.0), pc + Vec2::new(0.0, 3.0)], Stroke::new(1.5, ink));
         }
         Icon::Minimise => {
             p.line_segment([c + Vec2::new(-5.5, 3.0), c + Vec2::new(5.5, 3.0)], Stroke::new(1.6, ink));

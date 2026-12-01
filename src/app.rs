@@ -19,6 +19,8 @@ pub struct Pending {
     pub path: Option<PathBuf>,
     pub table: RawTable,
     pub kind: PendKind,
+    /// Read for a layer's files (its uid) rather than as the data first opened.
+    pub layer: Option<u64>,
 }
 
 pub struct Textures {
@@ -400,6 +402,7 @@ impl App {
                 PendKindHint::Nodes => PendKind::Nodes(auto_node_mapping(&table)),
             },
             table,
+            layer: None,
         };
         if confident {
             self.commit_import(pend);
@@ -409,6 +412,11 @@ impl App {
     }
 
     pub fn commit_import(&mut self, p: Pending) {
+        if p.layer.is_some() {
+            self.put_in_layer(p);
+            self.rebuild();
+            return;
+        }
         match p.kind {
             PendKind::Edges(mut m) => {
                 let path = p.path.clone();
@@ -2445,32 +2453,36 @@ f 2 4 8 6
         h.app.copy_selected_values(&ctx, None);
         assert!(h.app.toast.as_ref().unwrap().0.starts_with("Copied 3 values of “id”"));
 
+        // the data first opened is a layer, named after its file, with everything in it
+        assert_eq!(h.app.s.layers.len(), 1);
+        assert!(h.app.s.layers[0].base && h.app.s.layers[0].name == "e");
+        assert_eq!(h.app.s.layer_ix.counts[0], (5, 4));
         // a layer from the selection takes the nodes and the edges between them
         h.app.s.layers.push(crate::layers::Layer { name: "Plant".into(), ..Default::default() });
-        h.app.s.move_selection_to_layer(Some(0));
-        assert_eq!(h.app.s.layer_ix.counts[0], (3, 2), "a, b, c and the edges a–b, b–c");
+        h.app.s.move_selection_to_layer(Some(1));
+        assert_eq!(h.app.s.layer_ix.counts[1], (3, 2), "a, b, c and the edges a–b, b–c");
         // a second layer takes c away from the first
         h.app.s.clear_selection();
         h.app.s.set_selected(id(&h, "c"), true);
         h.app.s.set_selected(id(&h, "d"), true);
         h.app.s.layers.push(crate::layers::Layer { name: "Tanks".into(), ..Default::default() });
-        h.app.s.move_selection_to_layer(Some(1));
-        // the edge b–c stays in Plant: edges are members in their own right
-        assert_eq!(h.app.s.layer_ix.counts, vec![(2, 2), (2, 1)]);
+        h.app.s.move_selection_to_layer(Some(2));
+        // the edge b–c stays in Plant: edges are members in their own right; e and d–e stay in the first layer
+        assert_eq!(h.app.s.layer_ix.counts, vec![(1, 1), (2, 2), (2, 1)]);
         h.app.s.clear_selection();
 
         // one colour and opacity
-        h.app.s.layers[0].colour = Some([255, 0, 0]);
-        h.app.s.layers[0].opacity = 0.5;
+        h.app.s.layers[1].colour = Some([255, 0, 0]);
+        h.app.s.layers[1].opacity = 0.5;
         h.frames(2);
         let na = h.app.draw.nodes.iter().find(|n| n.idx as usize == id(&h, "a")).unwrap();
         assert_eq!(&na.rgba[..3], &[255, 0, 0]);
         assert!(na.rgba[3] <= 128, "{:?}", na.rgba);
         let ne = h.app.draw.nodes.iter().find(|n| n.idx as usize == id(&h, "e")).unwrap();
-        assert_eq!(ne.rgba[3], 255, "outside every layer: as drawn");
+        assert_eq!(ne.rgba[3], 255, "a layer left as it is: as drawn");
 
         // locked: clicking it selects nothing, Ctrl+A leaves it out
-        h.app.s.layers[1].locked = true;
+        h.app.s.layers[2].locked = true;
         h.app.s.layers_changed();
         h.frames(1);
         let pd = h.node_screen_pos(id(&h, "d"));
@@ -2484,7 +2496,7 @@ f 2 4 8 6
         h.app.s.clear_selection();
 
         // switched off: its nodes and edges go
-        h.app.s.layers[0].visible = false;
+        h.app.s.layers[1].visible = false;
         h.app.s.layers_changed();
         h.frames(2);
         assert_eq!((h.app.s.n_vis, h.app.s.n_vis_edges), (3, 2), "c, d, e with c–d and d–e");
@@ -2496,18 +2508,68 @@ f 2 4 8 6
         let mut h2 = Harness::new();
         h2.app.open_project(&file);
         h2.frames(2);
-        assert_eq!(h2.app.s.layers.len(), 2);
+        assert_eq!(h2.app.s.layers.len(), 3);
         assert_eq!(h2.app.s.n_vis, 3);
         assert!(h2.app.s.node_locked(h2.app.s.g.index["d"] as usize));
 
         // the layers panel on the graph draws, open and minimised
         h.app.layers_open = true;
-        h.app.layer_edit = Some(1);
+        h.app.layer_edit = Some(2);
         h.frames(2);
         assert!(h.last_texts.iter().any(|t| t.0 == "Layers"), "{:?}", h.last_texts);
         h.app.layers_open = false;
         h.frames(2);
-        assert!(h.last_texts.iter().any(|t| t.0.starts_with("2 layers · 1 off")), "{:?}", h.last_texts);
+        assert!(h.last_texts.iter().any(|t| t.0.starts_with("3 layers · 1 off")), "{:?}", h.last_texts);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_added_as_layers_keep_their_nodes_apart() {
+        let dir = std::env::temp_dir().join(format!("graphsight-filelayers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.csv"), "source,target\na,b\nb,c\n").unwrap();
+        // another network that also has an "a"
+        std::fs::write(dir.join("pipes.csv"), "from,to,size\na,x,100\nx,y,150\n").unwrap();
+        std::fs::write(dir.join("pipe nodes.csv"), "id,kind\na,valve\nx,tee\ny,end\nz,spare\n").unwrap();
+        let mut h = Harness::new();
+        h.app.load_path(dir.join("main.csv"), Some(PendKindHint::Edges));
+        h.frames(2);
+        h.app.add_layer_files(vec![dir.join("pipes.csv"), dir.join("pipe nodes.csv")], None);
+        h.frames(2);
+        let s = &h.app.s;
+        // a, b, c from the main file; pipes:a, pipes:x, pipes:y, pipes:z from the layer's files
+        assert_eq!((s.g.n(), s.g.edges.len()), (7, 4), "{:?}", s.g.ids);
+        assert!(s.g.index.contains_key("a") && s.g.index.contains_key("pipes:a") && s.g.index.contains_key("pipes:z"));
+        assert_eq!(s.layers.len(), 2);
+        assert!(s.layers[0].base && s.layers[1].name == "pipes" && s.layers[1].uid != 0);
+        assert_eq!(s.layer_ix.counts, vec![(3, 2), (4, 2)]);
+        // the attributes of both files are there
+        assert!(s.g.edge_col("size").is_some() && s.g.node_col("kind").is_some());
+        // switching the layer off leaves the main file's graph
+        h.app.s.layers[1].visible = false;
+        h.app.s.layers_changed();
+        assert_eq!((h.app.s.n_vis, h.app.s.n_vis_edges), (3, 2));
+        h.app.s.layers[1].visible = true;
+        h.app.s.layers_changed();
+
+        // kept in the session, files and all
+        let file = dir.join("files.graphsight");
+        h.app.save_project_to(&file).unwrap();
+        let mut h2 = Harness::new();
+        h2.app.open_project(&file);
+        h2.frames(2);
+        assert!(h2.app.error.is_none(), "{:?}", h2.app.error);
+        assert_eq!((h2.app.s.g.n(), h2.app.s.layers.len()), (7, 2));
+        assert_eq!(h2.app.s.layer_ix.counts, vec![(3, 2), (4, 2)]);
+
+        // deleting the layer takes its files out of the graph
+        h2.app.layers_open = true;
+        h2.frames(1);
+        let k = 1;
+        let l = h2.app.s.layers.remove(k);
+        h2.app.s.layer_files.retain(|f| f.uid != l.uid);
+        h2.app.rebuild();
+        assert_eq!(h2.app.s.g.n(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

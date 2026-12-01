@@ -53,8 +53,9 @@ pub struct ProjectFile {
     pub tours: Vec<crate::walk::Tour>,
     /// The time bar.
     pub time: crate::timebar::TimeSettings,
-    /// Layers of nodes and edges.
+    /// Layers of nodes and edges, and the files added as layers.
     pub layers: Vec<crate::layers::Layer>,
+    pub layer_files: Vec<LayerFilesRef>,
     pub layout: LayoutSettings,
     pub filter: FilterState,
     pub change: crate::changes::ChangeSettings,
@@ -90,6 +91,7 @@ impl Default for ProjectFile {
             tours: vec![],
             time: Default::default(),
             layers: vec![],
+            layer_files: vec![],
             layout: LayoutSettings::default(),
             filter: FilterState::default(),
             change: Default::default(),
@@ -174,6 +176,19 @@ impl App {
             tours: self.tours.clone(),
             time: s.time.clone(),
             layers: s.layers.clone(),
+            layer_files: s
+                .layer_files
+                .iter()
+                .map(|f| {
+                    let json = |p: &Option<PathBuf>| p.as_deref().is_some_and(is_json);
+                    LayerFilesRef {
+                        uid: f.uid,
+                        key: f.key.clone(),
+                        edges: f.edges.as_ref().map(|e| make_ref(e, base, json(&e.path))),
+                        nodes: f.nodes.as_ref().map(|nn| make_ref(nn, base, json(&nn.path))),
+                    }
+                })
+                .collect(),
             layout: s.layout.clone(),
             filter: s.filter.clone(),
             change: s.change.clone(),
@@ -347,6 +362,49 @@ impl App {
             }
         }
 
+        // files added as layers
+        for r in &pf.layer_files {
+            let mut f = crate::layers::LayerFiles { uid: r.uid, key: r.key.clone(), edges: None, nodes: None };
+            let mut json_done = false;
+            if let Some(e) = &r.edges {
+                match resolve(&e.path, &e.rel, base) {
+                    Some(p) if is_json(&p) => match read_json(&p) {
+                        Ok(j) => {
+                            json_done = true;
+                            let m = valid_edge_mapping(&e.mapping, &j.edges);
+                            f.edges = Some(TableSrc { name: e.name.clone(), path: Some(p.clone()), table: j.edges, mapping: m });
+                            f.nodes = j.nodes.map(|t| {
+                                let m = auto_node_mapping(&t);
+                                TableSrc { name: e.name.clone(), path: Some(p.clone()), table: t, mapping: m }
+                            });
+                        }
+                        Err(err) => warnings.push(format!("{}: {err:#}", p.display())),
+                    },
+                    Some(p) => match read_csv(&p) {
+                        Ok(t) => {
+                            let m = valid_edge_mapping(&e.mapping, &t);
+                            f.edges = Some(TableSrc { name: e.name.clone(), path: Some(p), table: t, mapping: m });
+                        }
+                        Err(err) => warnings.push(format!("{}: {err:#}", p.display())),
+                    },
+                    None => warnings.push(format!("Layer file not found: {}", e.path.as_deref().unwrap_or(&e.name))),
+                }
+            }
+            if let Some(nn) = r.nodes.as_ref().filter(|nn| !(json_done && nn.json)) {
+                match resolve(&nn.path, &nn.rel, base) {
+                    Some(p) => match read_csv(&p) {
+                        Ok(t) => {
+                            let m = valid_node_mapping(&nn.mapping, &t);
+                            f.nodes = Some(TableSrc { name: nn.name.clone(), path: Some(p), table: t, mapping: m });
+                        }
+                        Err(err) => warnings.push(format!("{}: {err:#}", p.display())),
+                    },
+                    None => warnings.push(format!("Layer file not found: {}", nn.path.as_deref().unwrap_or(&nn.name))),
+                }
+            }
+            self.s.layer_files.push(f);
+        }
+
         // ── settings, then the graph ──
         self.s.look = pf.look.clone();
         self.s.edge_attrs = pf.edge_attrs.clone();
@@ -409,4 +467,14 @@ fn valid_edge_mapping(m: &EdgeMapping, t: &RawTable) -> EdgeMapping {
 
 fn valid_node_mapping(m: &NodeMapping, t: &RawTable) -> NodeMapping {
     if m.id < t.headers.len() { m.clone() } else { auto_node_mapping(t) }
+}
+
+/// A layer's files in a session file.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LayerFilesRef {
+    pub uid: u64,
+    pub key: String,
+    pub edges: Option<SrcRef<EdgeMapping>>,
+    pub nodes: Option<SrcRef<NodeMapping>>,
 }
